@@ -1,0 +1,154 @@
+{
+  "name": "Ops 02 - Global Error Classifier, DLQ & Exponential Replay (Inactive Template)",
+  "active": false,
+  "settings": { "executionOrder": "v1", "saveManualExecutions": true },
+  "id": "ops-wf-02-dlq-replay",
+  "meta": { "templateCredsSetupCompleted": false },
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "op2-001",
+      "name": "Global Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [160, 180]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const raw = $input.first().json || {};\nconst errObj = raw.execution?.error || {};\nconst msg = String(errObj.message || 'Unknown error').replace(/Bearer\\s+[A-Za-z0-9\\-._~+/]+=*/gi, 'Bearer [REDACTED]').slice(0, 600);\nconst statusCode = Number(errObj.httpCode || errObj.statusCode || 0);\nconst isTransient = statusCode === 429 || (statusCode >= 500 && statusCode < 600) || /timeout|ECONNRESET|ETIMEDOUT|rate limit|temporarily unavailable/i.test(msg);\nconst errorClass = isTransient ? 'TRANSIENT_429_5XX' : 'PERMANENT_4XX_SCHEMA';\nconst now = new Date();\nconst nextRetryMs = now.getTime() + 60 * 1000; // Initial 1m backoff\nconst dlqId = 'DLQ-' + now.getTime() + '-' + Math.floor(Math.random() * 10000);\nreturn [{\n  json: {\n    dlq_id: dlqId,\n    workflow_name: String(raw.workflow?.name || 'unknown_workflow'),\n    failed_node: String(raw.execution?.lastNodeExecuted || 'unknown_node'),\n    error_class: errorClass,\n    error_message: msg,\n    retry_count: 0,\n    max_retries: 3,\n    next_retry_at: isTransient ? new Date(nextRetryMs).toISOString() : '',\n    payload_json: JSON.stringify(raw.execution?.data || {}),\n    status: isTransient ? 'PENDING_RETRY' : 'DEAD',\n    created_at: now.toISOString(),\n  }\n}];"
+      },
+      "id": "op2-002",
+      "name": "Classify Error & Build DLQ Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 180]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DLQ_STORE_URL }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ action: 'enqueue_dlq', record: $json }) }}"
+      },
+      "id": "op2-003",
+      "name": "Write To Dead-Letter Queue",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 180],
+      "credentials": { "httpHeaderAuth": { "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID", "name": "Ops Store API (Placeholder)" } }
+    },
+    {
+      "parameters": {
+        "rule": { "interval": [{ "field": "minutes", "minutesInterval": 5 }] }
+      },
+      "id": "op2-004",
+      "name": "Scheduled DLQ Retry Sweeper",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [160, 440]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dlq-manual-replay",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "op2-005",
+      "name": "Manual Single-Record Replay Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [160, 620],
+      "webhookId": "ops-wh-02"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DLQ_STORE_URL }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ action: 'fetch_due_dlq', dlq_id: $json.body?.dlq_id || '' }) }}"
+      },
+      "id": "op2-006",
+      "name": "Fetch Due DLQ Records",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [420, 520],
+      "credentials": { "httpHeaderAuth": { "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID", "name": "Ops Store API (Placeholder)" } }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const rec = $input.first().json.record || $input.first().json;\nconst backoffMinutes = [1, 5, 30];\nconst retryCount = Number(rec.retry_count || 0) + 1;\nconst maxRetries = Number(rec.max_retries || 3);\nconst exhausted = retryCount > maxRetries;\nconst nextMin = backoffMinutes[Math.min(retryCount - 1, backoffMinutes.length - 1)];\nconst nextRetryAt = exhausted ? '' : new Date(Date.now() + nextMin * 60 * 1000).toISOString();\nreturn [{\n  json: {\n    dlq_id: rec.dlq_id || '',\n    retry_count: retryCount,\n    exhausted,\n    next_status: exhausted ? 'DEAD' : 'RETRYING',\n    next_retry_at: nextRetryAt,\n    target_url: rec.replay_target_url || '',\n    payload_json: rec.payload_json || '{}',\n  }\n}];"
+      },
+      "id": "op2-007",
+      "name": "Compute Backoff (1m -> 5m -> 30m)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 520]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict", "version": 2 },
+          "conditions": [{ "id": "exhausted", "leftValue": "={{ $json.exhausted }}", "rightValue": true, "operator": { "type": "boolean", "operation": "equals" } }],
+          "combinator": "and"
+        }
+      },
+      "id": "op2-008",
+      "name": "Retries Exhausted?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [940, 520]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.OPS_FROM_EMAIL || 'alerts@example.com' }}",
+        "toEmail": "={{ $env.OPS_ALERT_EMAIL || 'ops@example.com' }}",
+        "subject": "=[DLQ DEAD] Manual intervention required: {{ $json.dlq_id }}",
+        "emailFormat": "html",
+        "html": "=<p>DLQ item <strong>{{ $json.dlq_id }}</strong> exceeded max retries ({{ $json.retry_count }}) and is marked <code>DEAD</code>.</p>"
+      },
+      "id": "op2-009",
+      "name": "Escalate DEAD Alert Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1200, 420],
+      "credentials": { "smtp": { "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID", "name": "SMTP Account (Placeholder)" } }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.target_url || $env.MAIN_WORKER_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.payload_json }}"
+      },
+      "id": "op2-010",
+      "name": "Replay Payload To Target",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1200, 620]
+    }
+  ],
+  "connections": {
+    "Global Error Trigger": { "main": [[{ "node": "Classify Error & Build DLQ Record", "type": "main", "index": 0 }]] },
+    "Classify Error & Build DLQ Record": { "main": [[{ "node": "Write To Dead-Letter Queue", "type": "main", "index": 0 }]] },
+    "Scheduled DLQ Retry Sweeper": { "main": [[{ "node": "Fetch Due DLQ Records", "type": "main", "index": 0 }]] },
+    "Manual Single-Record Replay Webhook": { "main": [[{ "node": "Fetch Due DLQ Records", "type": "main", "index": 0 }]] },
+    "Fetch Due DLQ Records": { "main": [[{ "node": "Compute Backoff (1m -> 5m -> 30m)", "type": "main", "index": 0 }]] },
+    "Compute Backoff (1m -> 5m -> 30m)": { "main": [[{ "node": "Retries Exhausted?", "type": "main", "index": 0 }]] },
+    "Retries Exhausted?": {
+      "main": [
+        [{ "node": "Escalate DEAD Alert Email", "type": "main", "index": 0 }],
+        [{ "node": "Replay Payload To Target", "type": "main", "index": 0 }]
+      ]
+    }
+  }
+}

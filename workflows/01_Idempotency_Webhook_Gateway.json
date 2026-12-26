@@ -1,0 +1,178 @@
+{
+  "name": "Ops 01 - Idempotency Webhook Gateway (Inactive Template)",
+  "active": false,
+  "settings": { "executionOrder": "v1", "saveManualExecutions": true },
+  "id": "ops-wf-01-idempotency",
+  "meta": { "templateCredsSetupCompleted": false },
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ops-gateway",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "op1-001",
+      "name": "Inbound Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [160, 300],
+      "webhookId": "ops-wh-01"
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ JSON.stringify($json.body || {}) }}",
+        "secret": "={{ $env.GATEWAY_HMAC_SECRET }}",
+        "dataPropertyName": "expected_hmac",
+        "encoding": "hex"
+      },
+      "id": "op1-002",
+      "name": "Compute Expected HMAC-SHA256",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [380, 300]
+    },
+    {
+      "parameters": {
+        "action": "hash",
+        "type": "SHA256",
+        "value": "={{ JSON.stringify({ event_id: ($('Inbound Webhook').first().json.headers?.['x-idempotency-key'] || $('Inbound Webhook').first().json.body?.event_id || ''), payload: ($('Inbound Webhook').first().json.body || {}) }) }}",
+        "dataPropertyName": "deterministic_key",
+        "encoding": "hex"
+      },
+      "id": "op1-003",
+      "name": "Build Deterministic Idempotency Key",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [600, 300]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const wh = $('Inbound Webhook').first().json;\nconst headers = wh.headers || {};\nconst providedSig = String(headers['x-signature-256'] || headers['x-hub-signature-256'] || '').replace(/^sha256=/i, '').trim();\nconst expectedSig = String($('Compute Expected HMAC-SHA256').first().json.expected_hmac || '').trim();\n\nfunction safeEqual(a, b) {\n  if (!a || !b) return false;\n  const len = Math.max(a.length, b.length);\n  let diff = a.length ^ b.length;\n  for (let i = 0; i < len; i++) {\n    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);\n  }\n  return diff === 0;\n}\n\nconst sigValid = safeEqual(providedSig, expectedSig);\nconst explicitKey = String(headers['x-idempotency-key'] || wh.body?.idempotency_key || wh.body?.event_id || '').trim();\nconst idempotencyKey = explicitKey || ('sha256:' + String($json.deterministic_key || '').slice(0, 32));\n\nreturn [{\n  json: {\n    sig_valid: sigValid,\n    idempotency_key: idempotencyKey,\n    source_system: String(headers['x-source-system'] || wh.body?.source || 'external_webhook'),\n    payload_json: JSON.stringify(wh.body || {}),\n    received_at: new Date().toISOString(),\n  }\n}];"
+      },
+      "id": "op1-004",
+      "name": "Verify Signature & Extract Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [840, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict", "version": 2 },
+          "conditions": [{ "id": "sig-ok", "leftValue": "={{ $json.sig_valid }}", "rightValue": true, "operator": { "type": "boolean", "operation": "equals" } }],
+          "combinator": "and"
+        }
+      },
+      "id": "op1-005",
+      "name": "HMAC Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1080, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: 'invalid_hmac_signature' }) }}",
+        "options": { "responseCode": 401 }
+      },
+      "id": "op1-006",
+      "name": "Respond 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1320, 480]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.IDEMPOTENCY_STORE_URL }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ action: 'acquire_lock', idempotency_key: $json.idempotency_key, source_system: $json.source_system, status: 'PROCESSING', payload_json: $json.payload_json, received_at: $json.received_at }) }}"
+      },
+      "id": "op1-007",
+      "name": "Check & Acquire Idempotency Lock",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 220],
+      "credentials": { "httpHeaderAuth": { "id": "REPLACE_WITH_YOUR_CREDENTIAL_ID", "name": "Ops Store API (Placeholder)" } }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict", "version": 2 },
+          "conditions": [{ "id": "lock-acq", "leftValue": "={{ $json.acquired === true }}", "rightValue": true, "operator": { "type": "boolean", "operation": "equals" } }],
+          "combinator": "and"
+        }
+      },
+      "id": "op1-008",
+      "name": "Lock Acquired?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1560, 220]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, status: 'duplicate_ignored', idempotency_key: $('Verify Signature & Extract Key').first().json.idempotency_key }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "op1-009",
+      "name": "Respond 200 Duplicate Ignored",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1800, 380]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, status: 'accepted', idempotency_key: $('Verify Signature & Extract Key').first().json.idempotency_key }) }}",
+        "options": { "responseCode": 202 }
+      },
+      "id": "op1-010",
+      "name": "Respond 202 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1800, 140]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAIN_WORKER_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $('Verify Signature & Extract Key').first().json.payload_json }}"
+      },
+      "id": "op1-011",
+      "name": "Dispatch Async Main Workflow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2040, 140]
+    }
+  ],
+  "connections": {
+    "Inbound Webhook": { "main": [[{ "node": "Compute Expected HMAC-SHA256", "type": "main", "index": 0 }]] },
+    "Compute Expected HMAC-SHA256": { "main": [[{ "node": "Build Deterministic Idempotency Key", "type": "main", "index": 0 }]] },
+    "Build Deterministic Idempotency Key": { "main": [[{ "node": "Verify Signature & Extract Key", "type": "main", "index": 0 }]] },
+    "Verify Signature & Extract Key": { "main": [[{ "node": "HMAC Signature Valid?", "type": "main", "index": 0 }]] },
+    "HMAC Signature Valid?": {
+      "main": [
+        [{ "node": "Check & Acquire Idempotency Lock", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401 Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "Check & Acquire Idempotency Lock": { "main": [[{ "node": "Lock Acquired?", "type": "main", "index": 0 }]] },
+    "Lock Acquired?": {
+      "main": [
+        [{ "node": "Respond 202 Accepted", "type": "main", "index": 0 }],
+        [{ "node": "Respond 200 Duplicate Ignored", "type": "main", "index": 0 }]
+      ]
+    },
+    "Respond 202 Accepted": { "main": [[{ "node": "Dispatch Async Main Workflow", "type": "main", "index": 0 }]] }
+  }
+}
